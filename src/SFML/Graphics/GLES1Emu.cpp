@@ -540,6 +540,8 @@ static void prepareDraw(int vertexCount) {
 static void emuDrawArrays(unsigned int mode, int first, int count) {
     prepareDraw(first + count);
     if (state().realDrawArrays) state().realDrawArrays(mode, first, count);
+    // Other GL code in this context can pass client pointers.
+    state().fns.bindBuffer(0x8892 /* GL_ARRAY_BUFFER */, 0);
 }
 
 } // extern "C"
