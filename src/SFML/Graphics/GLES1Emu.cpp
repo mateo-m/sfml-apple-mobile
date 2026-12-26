@@ -30,8 +30,10 @@
 //
 // Caveats:
 // - Only GL_FLOAT vertex/texcoord data with stride > 0 is
-//   supported (matches every site SFML calls glVertexPointer
-//   from). glColorPointer is restricted to GL_UNSIGNED_BYTE.
+//   supported, with the color and texcoord arrays interleaved in
+//   the vertex array (matches every site SFML calls
+//   glVertexPointer from). glColorPointer is restricted to
+//   GL_UNSIGNED_BYTE. glDrawElements is not supported.
 // - GL_LIGHTING / GL_ALPHA_TEST / GL_TEXTURE_2D enable/disable
 //   are swallowed (don't exist in GLES2).
 ////////////////////////////////////////////////////////////
@@ -43,6 +45,7 @@
 #include <glad/gl.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -117,7 +120,9 @@ struct GLES2Fns {
     typedef void (*PFN_disable_vertex_attrib_array)(unsigned int);
     typedef void (*PFN_vertex_attrib_4fv)(unsigned int, const float*);
     typedef void (*PFN_active_texture)(unsigned int);
+    typedef void (*PFN_gen_buffers)(int, unsigned int*);
     typedef void (*PFN_bind_buffer)(unsigned int, unsigned int);
+    typedef void (*PFN_buffer_data)(unsigned int, std::ptrdiff_t, const void*, unsigned int);
     typedef unsigned char (*PFN_is_program)(unsigned int);
 
     PFN_create_shader              createShader              = nullptr;
@@ -142,7 +147,9 @@ struct GLES2Fns {
     PFN_disable_vertex_attrib_array disableVertexAttribArray = nullptr;
     PFN_vertex_attrib_4fv          vertexAttrib4fv           = nullptr;
     PFN_active_texture             activeTexture             = nullptr;
+    PFN_gen_buffers                genBuffers                = nullptr;
     PFN_bind_buffer                bindBuffer                = nullptr;
+    PFN_buffer_data                bufferData                = nullptr;
     PFN_is_program                 isProgram                 = nullptr;
 
     bool ready = false;
@@ -178,7 +185,8 @@ constexpr unsigned int GL_NORMAL_ARRAY_GLES1        = 0x8075;
 struct State {
     GLES2Fns fns;
 
-    unsigned int program     = 0;
+    unsigned int program      = 0;
+    unsigned int vertexBuffer = 0;
     int          locMvp       = -1;
     int          locTexMatrix = -1;
     int          locUseTex    = -1;
@@ -200,7 +208,6 @@ struct State {
 
     // Saved real entry points (so emuDrawArrays can call ANGLE's draw)
     PFNGLDRAWARRAYSPROC   realDrawArrays   = nullptr;
-    PFNGLDRAWELEMENTSPROC realDrawElements = nullptr;
     PFNGLENABLEPROC       realEnable       = nullptr;
     PFNGLDISABLEPROC      realDisable      = nullptr;
 
@@ -239,7 +246,9 @@ void loadGLES2Fns(GLES2Fns& f) {
     f.disableVertexAttribArray = reinterpret_cast<GLES2Fns::PFN_disable_vertex_attrib_array>(loadProc("glDisableVertexAttribArray"));
     f.vertexAttrib4fv         = reinterpret_cast<GLES2Fns::PFN_vertex_attrib_4fv>(loadProc("glVertexAttrib4fv"));
     f.activeTexture           = reinterpret_cast<GLES2Fns::PFN_active_texture>(loadProc("glActiveTexture"));
+    f.genBuffers              = reinterpret_cast<GLES2Fns::PFN_gen_buffers>(loadProc("glGenBuffers"));
     f.bindBuffer              = reinterpret_cast<GLES2Fns::PFN_bind_buffer>(loadProc("glBindBuffer"));
+    f.bufferData              = reinterpret_cast<GLES2Fns::PFN_buffer_data>(loadProc("glBufferData"));
     f.isProgram               = reinterpret_cast<GLES2Fns::PFN_is_program>(loadProc("glIsProgram"));
 
     f.ready =
@@ -247,7 +256,7 @@ void loadGLES2Fns(GLES2Fns& f) {
         f.attachShader && f.bindAttribLocation && f.linkProgram && f.useProgram &&
         f.getUniformLocation && f.uniform1i && f.uniform4fv && f.uniformMatrix4fv &&
         f.vertexAttribPointer && f.enableVertexAttribArray && f.disableVertexAttribArray &&
-        f.bindBuffer;
+        f.genBuffers && f.bindBuffer && f.bufferData;
 }
 
 const char* kVertexShader =
@@ -338,6 +347,7 @@ bool ensureProgram(State& s) {
     }
     s.fns.deleteShader(vs);
     s.fns.deleteShader(fs);
+    s.fns.genBuffers(1, &s.vertexBuffer);
 
     s.locMvp       = s.fns.getUniformLocation(s.program, "u_mvp");
     s.locTexMatrix = s.fns.getUniformLocation(s.program, "u_texMatrix");
@@ -462,25 +472,30 @@ static void emuColor4ub(unsigned char r, unsigned char g, unsigned char b, unsig
     emuColor4f(r / 255.f, g / 255.f, b / 255.f, a / 255.f);
 }
 
+static const void* offsetIn(const VertexArray& base, const VertexArray& array) {
+    return reinterpret_cast<const void*>(
+        static_cast<const char*>(array.pointer) - static_cast<const char*>(base.pointer));
+}
+
 ////////////////////////////////////////////////////////////
 // The hot path. Compose mvp, bind program, set up vertex
 // attribs from the saved client array descriptors, then
 // dispatch to ANGLE's real glDrawArrays.
 ////////////////////////////////////////////////////////////
-static void prepareDraw() {
+static void prepareDraw(int vertexCount) {
     State& s = state();
     if (!ensureProgram(s)) return;
 
     s.fns.useProgram(s.program);
 
-    // apple-mobile: SFML's iOS code submits vertex data via client-side
-    // pointers (no VBO). The GLES2 spec says client-side pointers
-    // are valid only when GL_ARRAY_BUFFER==0. If any SFML code path
-    // (sf::VertexBuffer, sf::Shape's internal buffers) leaves a VBO
-    // bound, client pointers get reinterpreted as offsets into that
-    // VBO. Force the binding to 0 each draw so nothing upstream
-    // wedges our attribute reads.
-    s.fns.bindBuffer(0x8892 /* GL_ARRAY_BUFFER */, 0);
+    // apple-mobile: SFML passes one interleaved array in client memory.
+    // ANGLE's Metal backend copies each client attribute to a buffer from
+    // a pool of 160. When the pool runs out between two attributes of a
+    // draw, ANGLE reuses the first one's buffer and the draw is lost, so
+    // send the array in a buffer object instead.
+    s.fns.bindBuffer(0x8892 /* GL_ARRAY_BUFFER */, s.vertexBuffer);
+    s.fns.bufferData(0x8892, static_cast<std::ptrdiff_t>(vertexCount) * s.vertexArr.stride,
+                     s.vertexArr.pointer, 0x88E0 /* GL_STREAM_DRAW */);
 
     Mat4 mvp = Mat4::multiply(s.projection.back(), s.modelview.back());
     s.fns.uniformMatrix4fv(s.locMvp, 1, 0 /* transpose=false */, mvp.m);
@@ -496,7 +511,7 @@ static void prepareDraw() {
         s.fns.enableVertexAttribArray(kAttribPosition);
         s.fns.vertexAttribPointer(
             kAttribPosition, s.vertexArr.size, s.vertexArr.type,
-            0 /* normalized */, s.vertexArr.stride, s.vertexArr.pointer);
+            0 /* normalized */, s.vertexArr.stride, nullptr);
     } else {
         s.fns.disableVertexAttribArray(kAttribPosition);
     }
@@ -506,7 +521,7 @@ static void prepareDraw() {
         const unsigned char normalize = (s.colorArr.type == GL_UNSIGNED_BYTE) ? 1 : 0;
         s.fns.vertexAttribPointer(
             kAttribColor, s.colorArr.size, s.colorArr.type,
-            normalize, s.colorArr.stride, s.colorArr.pointer);
+            normalize, s.colorArr.stride, offsetIn(s.vertexArr, s.colorArr));
     } else {
         s.fns.disableVertexAttribArray(kAttribColor);
         s.fns.vertexAttrib4fv(kAttribColor, s.currentColor);
@@ -516,20 +531,17 @@ static void prepareDraw() {
         s.fns.enableVertexAttribArray(kAttribTexCoord);
         s.fns.vertexAttribPointer(
             kAttribTexCoord, s.texCoordArr.size, s.texCoordArr.type,
-            0, s.texCoordArr.stride, s.texCoordArr.pointer);
+            0, s.texCoordArr.stride, offsetIn(s.vertexArr, s.texCoordArr));
     } else {
         s.fns.disableVertexAttribArray(kAttribTexCoord);
     }
 }
 
 static void emuDrawArrays(unsigned int mode, int first, int count) {
-    prepareDraw();
+    prepareDraw(first + count);
     if (state().realDrawArrays) state().realDrawArrays(mode, first, count);
-}
-
-static void emuDrawElements(unsigned int mode, int count, unsigned int type, const void* indices) {
-    prepareDraw();
-    if (state().realDrawElements) state().realDrawElements(mode, count, type, indices);
+    // Other GL code in this context can pass client pointers.
+    state().fns.bindBuffer(0x8892 /* GL_ARRAY_BUFFER */, 0);
 }
 
 } // extern "C"
@@ -557,7 +569,6 @@ void installGLES1Emu() {
     // glad slots with our intercepts. emuDrawArrays will dispatch
     // here once it has set up the shader and attribs.
     s.realDrawArrays   = sf_glad_glDrawArrays;
-    s.realDrawElements = sf_glad_glDrawElements;
     s.realEnable       = sf_glad_glEnable;
     s.realDisable      = sf_glad_glDisable;
 
@@ -580,7 +591,6 @@ void installGLES1Emu() {
     sf_glad_glColor4ub           = reinterpret_cast<PFNGLCOLOR4UBPROC>          (&emuColor4ub);
 
     sf_glad_glDrawArrays         = reinterpret_cast<PFNGLDRAWARRAYSPROC>        (&emuDrawArrays);
-    sf_glad_glDrawElements       = reinterpret_cast<PFNGLDRAWELEMENTSPROC>      (&emuDrawElements);
 
     sf_glad_glEnable             = reinterpret_cast<PFNGLENABLEPROC>            (&emuEnable);
     sf_glad_glDisable            = reinterpret_cast<PFNGLDISABLEPROC>           (&emuDisable);
